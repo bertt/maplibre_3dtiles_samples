@@ -41,6 +41,13 @@
       line-height: 1.7; z-index: 20; max-width: 280px;
       box-shadow: 0 2px 10px rgba(0,0,0,.25); pointer-events: none;
     }
+    #atmos {
+      position: absolute; top: 10px; left: 10px; z-index: 5;
+      background: rgba(255,255,255,0.88); padding: 8px 12px;
+      border-radius: 6px; font-family: sans-serif; font-size: 12px;
+      line-height: 1.8; box-shadow: 0 2px 10px rgba(0,0,0,.25);
+    }
+    #atmos input[type=range] { width: 160px; vertical-align: middle; }
   </style>
 </head>
 <body>
@@ -62,6 +69,10 @@
 <div id="map"></div>
 <div id="loading">Laden van 3D panden&hellip;</div>
 <div id="info"></div>
+<div id="atmos">
+  <label>Tijd: <input id="hour" type="range" min="6" max="20" step="0.25" value="14"> <span id="hourLabel"></span></label><br>
+  <label>Mist: <input id="fog" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+</div>
 <div id="credits">
   🏠 <strong>Sibbe 3D Panden</strong><br>
   Kaart: <a href="https://openfreemap.org" target="_blank">OpenFreeMap</a> &middot;
@@ -78,7 +89,31 @@ import { GLTFExtensionsPlugin } from '3d-tiles-renderer/three/plugins';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 
-let scene, camera, renderer, mapInstance, tiles, tilesCamera;
+let scene, camera, renderer, mapInstance, tiles, tilesCamera, sun, ambient;
+const fogUniforms = {
+  fogEye: { value: new THREE.Vector3() },
+  fogColorU: { value: new THREE.Color('#cfe6ff') },
+  fogNear: { value: 1e9 },
+  fogFar: { value: 2e9 }
+};
+const fogMatrix = new THREE.Matrix3();
+const fogRhs = new THREE.Vector3();
+
+// Patch tile materials so buildings fade into the fog colour by distance to the camera
+function applyFog(material) {
+  if (material.userData.fogPatched) return;
+  material.userData.fogPatched = true;
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, fogUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFogWorld;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvFogWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFogWorld;\nuniform vec3 fogEye;\nuniform vec3 fogColorU;\nuniform float fogNear;\nuniform float fogFar;')
+      .replace('#include <dithering_fragment>', '#include <dithering_fragment>\ngl_FragColor.rgb = mix(gl_FragColor.rgb, fogColorU, smoothstep(fogNear, fogFar, distance(vFogWorld, fogEye)));');
+  };
+  material.needsUpdate = true;
+}
 
 const map = new maplibregl.Map({
   container: 'map',
@@ -115,6 +150,13 @@ async function load3dtiles(url, altOffset = 0) {
     // GLTFExtensionsPlugin sets up DRACOLoader/KTX2Loader and registers
     // EXT_structural_metadata + EXT_mesh_features for attribute queries
     tiles.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader, ktxLoader: ktx2Loader }));
+
+    tiles.addEventListener('load-model', ({ scene: model }) => {
+      model.traverse(o => {
+        if (!o.material) return;
+        (Array.isArray(o.material) ? o.material : [o.material]).forEach(applyFog);
+      });
+    });
 
     tiles.group.name = 'tiles';
     sceneInst.add(tiles.group);
@@ -170,8 +212,9 @@ async function load3dtiles(url, altOffset = 0) {
       scene = new THREE.Scene();
 
       // Soft ambient fill + directional sun light in local ENU space (East=+X, Up=+Y, South=+Z)
-      scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-      const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+      ambient = new THREE.AmbientLight(0xffffff, 0.6);
+      scene.add(ambient);
+      sun = new THREE.DirectionalLight(0xffffff, 2.0);
       sun.position.set(1, 2, 0.5); // from northeast, high elevation
       scene.add(sun);
 
@@ -196,6 +239,12 @@ async function load3dtiles(url, altOffset = 0) {
       tilesCamera.matrixWorldInverse.copy(V);
       tilesCamera.matrixWorld.copy(V).invert();
 
+      // Camera position in local ENU metres: the point where clip x, y and w are all zero
+      const e = camera.projectionMatrix.elements;
+      fogMatrix.set(e[0], e[4], e[8], e[1], e[5], e[9], e[3], e[7], e[11]);
+      fogRhs.set(-e[12], -e[13], -e[15]);
+      fogUniforms.fogEye.value.copy(fogRhs.applyMatrix3(fogMatrix.invert()));
+
       renderer.resetState();
       renderer.render(scene, camera);
       if (tiles) tiles.update();
@@ -210,10 +259,14 @@ async function load3dtiles(url, altOffset = 0) {
     type: 'raster-dem',
     url: 'https://tiles.mapterhorn.com/tilejson.json'
   });
+  map.addSource('hillshade-dem', {
+    type: 'raster-dem',
+    url: 'https://tiles.mapterhorn.com/tilejson.json'
+  });
   map.addLayer({
     id: 'hillshading',
     type: 'hillshade',
-    source: 'terrain-dem',
+    source: 'hillshade-dem',
     paint: { 'hillshade-shadow-color': '#473B24', 'hillshade-exaggeration': 0.5 }
   });
   map.setTerrain({ source: 'terrain-dem', exaggeration: 1 });
@@ -224,6 +277,56 @@ async function load3dtiles(url, altOffset = 0) {
     .forEach(l => map.setLayoutProperty(l.id, 'visibility', 'none'));
 
   map.addLayer(customLayer);
+  // --- Atmosphere: sun position, light, sky and fog driven by sliders ---
+  const hourEl = document.getElementById('hour');
+  const fogEl = document.getElementById('fog');
+  const lerpHex = (a, b, t) => '#' + new THREE.Color(a).lerp(new THREE.Color(b), t).getHexString();
+
+  function updateAtmosphere() {
+    const hour = parseFloat(hourEl.value);
+    const fog = parseFloat(fogEl.value);
+    const t = (hour - 6) / 14;                      // 0 = sunrise, 1 = sunset
+    const az = Math.PI / 2 + Math.PI * t;           // east -> south -> west
+    const el = Math.max(0.08, Math.sin(Math.PI * t) * 0.9);
+    const warm = 1 - Math.min(1, Math.sin(Math.PI * t) * 1.6); // 1 near horizon, 0 high sun
+    document.getElementById('hourLabel').textContent =
+      `${Math.floor(hour)}:${String(Math.round((hour % 1) * 60)).padStart(2, '0')}`;
+
+    const sunColor = lerpHex('#fff6e8', '#ff9a4d', warm);
+    if (sun) {
+      // local ENU space: East=+X, Up=+Y, South=+Z
+      sun.position.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
+      sun.color.set(sunColor);
+      sun.intensity = 1.2 + 1.0 * Math.sin(el);
+    }
+    if (ambient) ambient.color.set(lerpHex('#ffffff', '#9db4ff', warm * 0.6));
+
+    const skyColor = lerpHex('#3a8cff', '#ff8a5c', warm);
+    const horizonColor = lerpHex('#cfe6ff', '#ffc9a0', warm);
+    map.setLight({
+      anchor: 'map',
+      color: sunColor,
+      intensity: 0.4,
+      'ambient-color': lerpHex('#ffffff', '#9db4ff', warm * 0.6),
+      'ambient-intensity': 0.6
+    });
+    fogUniforms.fogColorU.value.set(horizonColor);
+    fogUniforms.fogNear.value = fog > 0 ? 200 : 1e9;
+    fogUniforms.fogFar.value = fog > 0 ? 6000 - 5200 * fog : 2e9;
+    map.setSky({
+      'sky-color': skyColor,
+      'horizon-color': horizonColor,
+      'fog-color': horizonColor,
+      'sky-horizon-blend': 0.5,
+      'horizon-fog-blend': 0.3 + 0.6 * fog,
+      'fog-ground-blend': 0.9 - 0.8 * fog
+    });
+    map.setPaintProperty('hillshading', 'hillshade-illumination-direction', (az * 180 / Math.PI) % 360);
+    map.triggerRepaint();
+  }
+  hourEl.addEventListener('input', updateAtmosphere);
+  fogEl.addEventListener('input', updateAtmosphere);
+  updateAtmosphere();
 
   // --- Selection shader: only renders the selected feature ID in orange ---
   const selectionMaterial = new THREE.ShaderMaterial({
